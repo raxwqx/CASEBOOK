@@ -581,7 +581,8 @@ class CasebookTestCase(unittest.TestCase):
         add_evidence(self.root, self.write_input())
         output = self.base / "failing.digest.json"
         export_digest(self.root, output)
-        output.write_text(output.read_text(encoding="utf-8").replace("1.1.0", "9.9.9"), encoding="utf-8")
+        from casebook import __version__
+        output.write_text(output.read_text(encoding="utf-8").replace(__version__, "9.9.9"), encoding="utf-8")
         stdout = io.StringIO()
         errors = io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(errors):

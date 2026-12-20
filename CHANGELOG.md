@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.2.0 - 2026-12-20
+
+- Added audit-journal Merkle transparency snapshots with `casebook merkle show` and deterministic, domain-separated SHA-256 tree roots.
+- Added offline inclusion proofs with `casebook merkle proof` and `casebook merkle verify`, selectable by audit sequence, evidence ID, finding ID or note ID. Verification can optionally check an artifact's SHA-256 and byte size against the proven event.
+- Added append-only consistency proofs with `casebook merkle extend` and `casebook merkle verify-extend`, proving that a newer audit journal extends a previously saved Merkle snapshot without modifying the case. Proof generation refuses damaged hash chains, shorter or diverged prefixes and snapshots from another case.
+- Added `casebook delta CASE --since MANIFEST` to summarize additions, removals, changed records and audit-prefix continuity against a previously exported digest manifest.
+- Added `casebook analyze CASE [--strict]` for read-only consistency checks: unregistered evidence references, invalid labels, duplicate IDs and digests, contradictory note/finding/evidence timestamps, audit clock regressions, unrecognized audit actions and integrity failures.
+- Fixed API `add_note` event times bypassing validation/normalization, and fixed timeline sorting for mixed UTC offsets or legacy invalid timestamps.
+- Hardened `verify` to report unreadable or directory data paths without crashing and to flag unexpected files, directories or symbolic links in the `findings/`, `timeline/` and `audit/` directories.
+- Digest manifests can no longer be written inside the case directory; report destinations can no longer target protected case directories or symbolic links. Failed report/digest/artifact writes clean up partial files.
+- Fixed digest-anchor verification edge handling for a zero-count anchor and tightened manifest digest validation.
+- Escaped Markdown table cells and headings in generated reports.
+- Updated `doctor` to report the actual terminal encoding/ASCII fallback and report-directory writability.
+- Fixed `finding add` API type validation and label whitespace around severity/status/evidence IDs.
+- Expanded the regression suite to 88 tests and updated English/Turkish README and format, architecture and methodology documentation.
+
 ## 1.1.0 - 2026-11-18
 
 - Added external, read-only SHA-256 case digest manifests with `casebook digest CASE --out FILE` and `casebook digest CASE --verify FILE`.

@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import html
 import json
-import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .core import load_case, timeline_from_events, verify_case
-from .integrity import read_jsonl, sha256_bytes, utc_now
+from .core import (
+    _write_exclusive_file,
+    load_case,
+    resolve_new_output_path,
+    timeline_from_events,
+    verify_case,
+)
+from .integrity import append_audit, read_jsonl, sha256_bytes, utc_now
 
 REPORT_SCHEMA_VERSION = 2
 MAX_REPORT_SIZE_BYTES = 64 * 1024 * 1024
@@ -25,6 +30,17 @@ def _safe_int(value: Any) -> int:
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     return 0
+
+
+def _md_cell(value: Any) -> str:
+    """Escape a value for a single Markdown table cell."""
+    text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("|", "\\|")
+
+
+def _md_line(value: Any) -> str:
+    """Keep a value on one Markdown heading or list line."""
+    return str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
 def _collect_index(path: Path, errors: list[str]) -> list[dict[str, Any]]:
@@ -71,13 +87,13 @@ def render_markdown(data: dict[str, Any]) -> str:
     case = data["case"]
     integrity = data["integrity"]
     lines = [
-        f"# CASEBOOK Investigation Report: {case.get('title', 'Untitled case')}",
+        f"# CASEBOOK Investigation Report: {_md_line(case.get('title', 'Untitled case'))}",
         "",
-        f"- **Case ID:** `{case.get('case_id', 'unknown')}`",
-        f"- **Analyst:** {case.get('analyst', 'unspecified')}",
-        f"- **Created (UTC):** {case.get('created_at', 'unknown')}",
-        f"- **Report generated (UTC):** {data['generated_at']}",
-        f"- **Status:** {case.get('status', 'unknown')}",
+        f"- **Case ID:** `{_md_line(case.get('case_id', 'unknown'))}`",
+        f"- **Analyst:** {_md_line(case.get('analyst', 'unspecified'))}",
+        f"- **Created (UTC):** {_md_line(case.get('created_at', 'unknown'))}",
+        f"- **Report generated (UTC):** {_md_line(data['generated_at'])}",
+        f"- **Status:** {_md_line(case.get('status', 'unknown'))}",
         "",
         "> Scope note: this report describes records held in this CASEBOOK case. It does not independently validate the truth of analyst statements or establish legal chain-of-custody requirements.",
         "",
@@ -99,20 +115,30 @@ def render_markdown(data: dict[str, Any]) -> str:
     if data["evidence"]:
         lines += ["| ID | Filename | SHA-256 | Size (bytes) | Type |", "|---|---|---|---:|---|"]
         for record in data["evidence"]:
-            filename = str(record.get("filename", "")).replace("|", "\\|").replace("\n", " ")
-            lines.append(f"| {record.get('evidence_id')} | {filename} | `{record.get('sha256')}` | {_safe_int(record.get('size_bytes'))} | {record.get('kind')} |")
+            lines.append(
+                "| {} | {} | `{}` | {} | {} |".format(
+                    _md_cell(record.get("evidence_id", "")),
+                    _md_cell(record.get("filename", "")),
+                    _md_cell(record.get("sha256", "")),
+                    _safe_int(record.get("size_bytes")),
+                    _md_cell(record.get("kind", "")),
+                )
+            )
     else:
         lines.append("No evidence has been registered.")
     lines += ["", "## Findings", ""]
     if data["findings"]:
         for finding in data["findings"]:
+            linked = finding.get("evidence_ids", [])
+            if not isinstance(linked, list):
+                linked = []
             lines += [
-                f"### {finding.get('finding_id')} · {finding.get('title')}",
+                f"### {_md_line(finding.get('finding_id'))} · {_md_line(finding.get('title'))}",
                 "",
-                f"- **Severity:** {str(finding.get('severity', 'info')).upper()}",
-                f"- **Status:** {finding.get('status', 'open')}",
-                f"- **Created (UTC):** {finding.get('created_at', 'unknown')}",
-                f"- **Evidence:** {', '.join(finding.get('evidence_ids', [])) or 'None linked'}",
+                f"- **Severity:** {_md_line(str(finding.get('severity', 'info')).upper())}",
+                f"- **Status:** {_md_line(finding.get('status', 'open'))}",
+                f"- **Created (UTC):** {_md_line(finding.get('created_at', 'unknown'))}",
+                f"- **Evidence:** {_md_line(', '.join(str(item) for item in linked)) or 'None linked'}",
                 "",
                 str(finding.get("description", "")),
                 "",
@@ -123,9 +149,14 @@ def render_markdown(data: dict[str, Any]) -> str:
     if data["timeline"]:
         lines += ["| Time | Type | Event | Source / detail |", "|---|---|---|---|"]
         for event in data["timeline"]:
-            label = str(event.get("label", "")).replace("|", "\\|").replace("\n", " ")
-            source = str(event.get("source", "")).replace("|", "\\|").replace("\n", " ")
-            lines.append(f"| {event.get('when', '')} | {event.get('kind', '')} | {label} | {source} |")
+            lines.append(
+                "| {} | {} | {} | {} |".format(
+                    _md_cell(event.get("when", "")),
+                    _md_cell(event.get("kind", "")),
+                    _md_cell(event.get("label", "")),
+                    _md_cell(event.get("source", "")),
+                )
+            )
     else:
         lines.append("No timeline events have been recorded.")
     lines += [
@@ -224,26 +255,21 @@ def write_report(case_path: str | Path, fmt: str, out: str | Path | None = None)
     else:
         raise ValueError("Report format must be markdown, json, or html.")
     if out:
-        destination = Path(out).expanduser().resolve()
+        destination = resolve_new_output_path(out, root, label="Report")
     else:
         safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(metadata.get("case_id", "case"))) or "case"
         destination = _default_report_path(root, safe_id, ext)
-    destination.parent.mkdir(parents=True, exist_ok=True)
     # Never silently overwrite prior reports.
     if destination.exists():
         raise FileExistsError(f"Report destination already exists: {destination}")
     encoded = content.encode("utf-8")
     if len(encoded) > MAX_REPORT_SIZE_BYTES:
         raise ValueError("Generated report exceeds CASEBOOK's 64 MiB report limit.")
-    with destination.open("xb") as stream:
-        stream.write(encoded)
-        stream.flush()
-        os.fsync(stream.fileno())
+    _write_exclusive_file(destination, encoded)
     from .core import _write_case_metadata
     integrity = data["integrity"]
     integrity["report_audit_recorded"] = True
     try:
-        from .integrity import append_audit
         append_audit(root, "report.generated", {"format": ext, "path": str(destination), "sha256": sha256_bytes(encoded)})
     except (ValueError, OSError):
         # The report is already durable. A damaged audit journal must not hide

@@ -36,3 +36,11 @@ jobs:
           python -m casebook add .ci-casebook examples/casebook-demo-bundle.zip --source "CI smoke test"
           python -m casebook digest .ci-casebook --out .ci-casebook.digest.json
           python -m casebook digest .ci-casebook --verify .ci-casebook.digest.json
+      - name: Verify Merkle proof, delta and analysis smoke paths
+        run: |
+          python -m casebook merkle show .ci-casebook --out .ci-casebook.merkle.json
+          python -m casebook merkle proof .ci-casebook --sequence 2 --out .ci-casebook.proof.json
+          python -m casebook note .ci-casebook --text "CI smoke note"
+          python -m casebook delta .ci-casebook --since .ci-casebook.digest.json
+          python -m casebook merkle extend .ci-casebook --since .ci-casebook.merkle.json --out .ci-casebook.consistency.json
+          python -m casebook analyze .ci-casebook

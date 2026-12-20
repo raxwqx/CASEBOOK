@@ -34,6 +34,81 @@ class CasebookError(Exception):
     """An expected, user-correctable CASEBOOK operation error."""
 
 
+def parse_utc_timestamp(value: str) -> datetime:
+    """Parse an ISO-8601 timestamp and normalize it to UTC (second precision)."""
+    if not isinstance(value, str):
+        raise ValueError("Timestamp must be an ISO-8601 string.")
+    raw = value.strip()
+    if not raw:
+        raise ValueError("Timestamp cannot be empty.")
+    # Only a trailing Z is a UTC designator; never rewrite a Z elsewhere in the string.
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def normalize_timestamp(value: str) -> str:
+    """Return a canonical UTC timestamp string ending in Z."""
+    return parse_utc_timestamp(value).isoformat().replace("+00:00", "Z")
+
+
+def _safe_sequence(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return 0
+
+
+PROTECTED_CASE_DIRS = ("evidence", "audit", "findings", "timeline")
+
+
+def resolve_new_output_path(
+    path: str | Path,
+    root: Path | None = None,
+    *,
+    label: str,
+    outside_case: bool = False,
+) -> Path:
+    """Resolve a new output destination and keep writes away from case internals."""
+    candidate = Path(path).expanduser()
+    if candidate.is_symlink():
+        raise CasebookError(f"{label} destination must not be a symbolic link.")
+    resolved = candidate.resolve(strict=False)
+    if root is not None:
+        root_resolved = root.resolve()
+        try:
+            relative = resolved.relative_to(root_resolved)
+        except ValueError:
+            return resolved
+        if outside_case:
+            raise CasebookError(f"{label} must be stored outside the case directory: {candidate}")
+        if relative == Path("."):
+            raise CasebookError(f"{label} destination must not be the case directory itself.")
+        if relative.parts and relative.parts[0].casefold() in PROTECTED_CASE_DIRS:
+            raise CasebookError(
+                f"{label} destination must not be inside the case '{relative.parts[0]}/' directory: {candidate}"
+            )
+    return resolved
+
+
+def _write_exclusive_file(destination: Path, content: bytes) -> None:
+    """Create a durable new file exclusively; never leave a partial file behind."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    try:
+        with destination.open("xb") as stream:
+            created = True
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except Exception:
+        if created:
+            destination.unlink(missing_ok=True)
+        raise
+
+
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # A uniquely named temporary file avoids following a pre-planted .tmp symlink.
@@ -317,6 +392,8 @@ def zipfile_is_zip(path: Path) -> bool:
 
 def add_note(case_path: str | Path, text: str, kind: str = "observation", event_time: str | None = None) -> dict[str, Any]:
     root, metadata = load_case(case_path)
+    if not isinstance(text, str) or not isinstance(kind, str):
+        raise CasebookError("Note text and kind must be strings.")
     clean_text = text.strip()
     if not clean_text:
         raise CasebookError("Note text cannot be empty.")
@@ -324,7 +401,15 @@ def add_note(case_path: str | Path, text: str, kind: str = "observation", event_
         raise CasebookError("Note text exceeds 8,000 characters.")
     if kind not in NOTE_KINDS:
         raise CasebookError(f"Unknown note kind '{kind}'. Choose: {', '.join(sorted(NOTE_KINDS))}.")
-    when = event_time or utc_now()
+    if event_time is not None:
+        try:
+            when = normalize_timestamp(event_time)
+        except (TypeError, ValueError) as exc:
+            raise CasebookError(
+                "Invalid event time; use ISO-8601 such as 2026-10-24T12:30:00Z."
+            ) from exc
+    else:
+        when = utc_now()
     record = {
         "note_id": _next_note_id(root),
         "recorded_at": utc_now(),
@@ -340,19 +425,31 @@ def add_note(case_path: str | Path, text: str, kind: str = "observation", event_
 
 def add_finding(case_path: str | Path, title: str, severity: str, description: str, status: str = "open", evidence_ids: list[str] | None = None) -> dict[str, Any]:
     root, metadata = load_case(case_path)
+    if not all(isinstance(value, str) for value in (title, description, severity, status)):
+        raise CasebookError("Finding title, description, severity and status must be strings.")
     title, description = title.strip(), description.strip()
     if not title or not description:
         raise CasebookError("Finding title and description are required.")
     if len(title) > 240 or len(description) > 8000:
         raise CasebookError("Finding title or description exceeds the allowed length.")
-    severity, status = severity.lower(), status.lower()
+    severity, status = severity.strip().lower(), status.strip().lower()
     if severity not in SEVERITIES:
         raise CasebookError(f"Invalid severity. Choose: {', '.join(sorted(SEVERITIES))}.")
     if status not in FINDING_STATUSES:
         raise CasebookError(f"Invalid status. Choose: {', '.join(sorted(FINDING_STATUSES))}.")
     evidence_records = read_jsonl(root / "evidence" / "index.jsonl")
     available_ids = {str(item.get("evidence_id")) for item in evidence_records}
-    ids = sorted(set(evidence_ids or []))
+    raw_ids = evidence_ids or []
+    if not isinstance(raw_ids, list):
+        raise CasebookError("Evidence IDs must be provided as a list of strings.")
+    cleaned_ids: list[str] = []
+    for item in raw_ids:
+        if not isinstance(item, str):
+            raise CasebookError("Evidence IDs must be strings.")
+        value = item.strip()
+        if value:
+            cleaned_ids.append(value)
+    ids = sorted(set(cleaned_ids))
     missing = [item for item in ids if item not in available_ids]
     if missing:
         raise CasebookError(f"Unknown evidence ID(s): {', '.join(missing)}")
@@ -376,12 +473,41 @@ def _same_records(actual: list[dict[str, Any]], expected: list[dict[str, Any]]) 
     return len(actual) == len(expected) and all(canonical_json(a) == canonical_json(e) for a, e in zip(actual, expected))
 
 
+def _check_data_directory(
+    root: Path,
+    relative_dir: str,
+    expected_file: str,
+    label: str,
+    issues: list[str],
+) -> None:
+    directory = root / relative_dir
+    if directory.is_symlink():
+        issues.append(f"Symbolic link in place of {label} directory: {relative_dir}.")
+        return
+    if not directory.is_dir():
+        issues.append(f"Missing {label} directory: {relative_dir}.")
+        return
+    try:
+        entries = list(directory.iterdir())
+    except OSError as exc:
+        issues.append(f"Cannot inspect {label} directory: {exc}")
+        return
+    for entry in entries:
+        relative = entry.relative_to(root).as_posix()
+        if entry.is_symlink():
+            issues.append(f"Symbolic link in {label} directory: {relative}.")
+        elif entry.is_dir():
+            issues.append(f"Unexpected directory in {label} directory: {relative}.")
+        elif entry.name != expected_file:
+            issues.append(f"Unregistered file in {label} directory: {relative}.")
+
+
 def verify_case(case_path: str | Path) -> dict[str, Any]:
     root, metadata = load_case(case_path)
     issues: list[str] = []
     try:
         audit = read_jsonl(root / "audit" / "events.jsonl")
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         audit, issues = [], [str(exc)]
     issues.extend(verify_audit(audit))
     init_events = [item for item in audit if item.get("action") == "case.initialized"]
@@ -404,7 +530,7 @@ def verify_case(case_path: str | Path) -> dict[str, Any]:
         evidence_index = read_jsonl(root / "evidence" / "index.jsonl")
         if not _same_records(evidence_index, expected_evidence):
             issues.append("Evidence index does not match the evidence records in the audit journal.")
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         evidence_index = []
         issues.append(str(exc))
     checked_files = 0
@@ -482,15 +608,19 @@ def verify_case(case_path: str | Path) -> dict[str, Any]:
         finding_index = read_jsonl(root / "findings" / "findings.jsonl")
         if not _same_records(finding_index, expected_findings):
             issues.append("Finding index does not match the finding records in the audit journal.")
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         issues.append(str(exc))
     expected_notes = [e["details"]["record"] for e in audit if e.get("action") == "timeline.note_added" and isinstance(e.get("details"), dict) and isinstance(e["details"].get("record"), dict)]
     try:
         note_index = read_jsonl(root / "timeline" / "events.jsonl")
         if not _same_records(note_index, expected_notes):
             issues.append("Timeline index does not match the note records in the audit journal.")
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         issues.append(str(exc))
+
+    _check_data_directory(root, "findings", "findings.jsonl", "findings", issues)
+    _check_data_directory(root, "timeline", "events.jsonl", "timeline", issues)
+    _check_data_directory(root, "audit", "events.jsonl", "audit", issues)
 
     return {
         "ok": not issues,
@@ -527,6 +657,14 @@ def timeline_from_events(audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
             record = details.get("record", {})
             if isinstance(record, dict):
                 events.append({"when": record.get("created_at", event.get("timestamp")), "kind": "finding", "label": f"{record.get('finding_id')} · {record.get('title')}", "source": record.get("severity", "info"), "sequence": event.get("sequence")})
-    # ISO timestamps sort lexicographically when they are normalized to UTC. Invalid/unknown values sort last.
-    events.sort(key=lambda item: (str(item.get("when", "~")), int(item.get("sequence", 0))))
+    # Normalize timestamps to UTC so offsets and mixed input formats compare correctly.
+    # Invalid or unknown values sort last while preserving their audit sequence order.
+    def sort_key(item: dict[str, Any]) -> tuple[int, str, int]:
+        sequence = _safe_sequence(item.get("sequence"))
+        try:
+            return (0, normalize_timestamp(item.get("when")), sequence)
+        except (TypeError, ValueError):
+            return (1, "", sequence)
+
+    events.sort(key=sort_key)
     return events
